@@ -70,6 +70,13 @@ interface AppServerState {
   client: CodexJsonRpcClient;
 }
 
+interface ServerSlot {
+  version?: string;
+  ready: Promise<AppServerState>;
+  client?: CodexJsonRpcClient;
+  users: number;
+}
+
 interface ActiveRun {
   client: CodexJsonRpcClient;
   threadId: string;
@@ -157,8 +164,8 @@ async function disposeQuietly(managed: ManagedProcess): Promise<void> {
 export class CodexProviderAdapter implements ProviderAdapter {
   private readonly spawnProcess: SpawnManagedProcess;
   private readonly launchCwd = process.cwd();
-  private state: AppServerState | null = null;
-  private starting: Promise<AppServerState> | null = null;
+  private current: ServerSlot | null = null;
+  private readonly slots = new Set<ServerSlot>();
   private readonly activeRuns = new Map<string, ActiveRun>();
 
   constructor(options: CodexProviderAdapterOptions = {}) {
@@ -213,9 +220,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
   }
 
   async dispose(): Promise<void> {
-    const state = this.state;
-    this.state = null;
-    if (state) await disposeQuietly(state.process);
+    await Promise.all([...this.slots].map((slot) => this.closeSlot(slot)));
   }
 
   private async *stream(
@@ -228,6 +233,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
     }
 
     let client: CodexJsonRpcClient | null = null;
+    let release: (() => Promise<void>) | undefined;
     let nativeStateAdvanced = false;
     let active: ActiveRun | null = null;
     let notifications: AsyncIterableIterator<CodexNotification> | null = null;
@@ -250,7 +256,8 @@ export class CodexProviderAdapter implements ProviderAdapter {
     };
 
     try {
-      const state = await this.ensureAppServer();
+      const state = await this.acquireAppServer();
+      release = state.release;
       client = state.client;
       const thread = resumeThreadId === null
         ? parseThreadResult(await client.request<CodexThreadResult>('thread/start', this.threadStartParams(request)))
@@ -334,6 +341,7 @@ export class CodexProviderAdapter implements ProviderAdapter {
     } finally {
       await notifications?.return?.();
       cleanup();
+      await release?.();
     }
   }
 
@@ -376,17 +384,35 @@ export class CodexProviderAdapter implements ProviderAdapter {
     return notification.params.threadId === threadId && notification.params.turnId === turnId;
   }
 
-  private async ensureAppServer(): Promise<AppServerState> {
-    if (this.state && !this.state.client.closed) return this.state;
-    if (this.starting) return this.starting;
-    this.starting = this.startAppServer();
-    try {
-      const state = await this.starting;
-      this.state = state;
-      return state;
-    } finally {
-      this.starting = null;
+  private async acquireAppServer(version?: string) {
+    let slot = this.current;
+    if (!slot || slot.client?.closed || (version !== undefined && slot.version !== version)) {
+      const previous = slot;
+      slot = { ready: this.startAppServer(), version, users: 0 };
+      this.current = slot;
+      this.slots.add(slot);
+      if (previous && previous.users === 0) void this.closeSlot(previous);
     }
+    // A scan can replace the binary while an old process is still serving a turn.
+    const acquired = slot;
+    acquired.users++;
+    const release = async () => {
+      if (--acquired.users === 0 && this.current !== acquired) await this.closeSlot(acquired);
+    };
+    try {
+      const state = await acquired.ready;
+      acquired.client = state.client;
+      return { ...state, release };
+    } catch (error) {
+      await this.closeSlot(acquired);
+      throw error;
+    }
+  }
+
+  private async closeSlot(slot: ServerSlot): Promise<void> {
+    if (!this.slots.delete(slot)) return;
+    if (this.current === slot) this.current = null;
+    try { await disposeQuietly((await slot.ready).process); } catch { /* Startup already cleaned up. */ }
   }
 
   private async startAppServer(): Promise<AppServerState> {
@@ -415,10 +441,8 @@ export class CodexProviderAdapter implements ProviderAdapter {
   }
 
   private async invalidateClient(client: CodexJsonRpcClient): Promise<void> {
-    const state = this.state;
-    if (!state || state.client !== client) return;
-    this.state = null;
-    await disposeQuietly(state.process);
+    const slot = [...this.slots].find((entry) => entry.client === client);
+    if (slot) await this.closeSlot(slot);
   }
 
   private async staticMetadata(): Promise<{ version: string; models: CodexModelListResult }> {
@@ -426,11 +450,28 @@ export class CodexProviderAdapter implements ProviderAdapter {
     await this.runCommand(['app-server', '--help']);
     const version = versionOutput.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0];
     if (!version) throw new CodexAdapterError('adapter_protocol_error');
-    const state = await this.ensureAppServer();
-    const models = parseModelListResult(
-      await state.client.request<CodexModelListResult>('model/list', {}),
-    );
-    return { version, models };
+    const state = await this.acquireAppServer(version);
+    try {
+      const models = await this.listModels(state.client);
+      return { version, models };
+    } finally {
+      await state.release();
+    }
+  }
+
+  private async listModels(client: CodexJsonRpcClient): Promise<CodexModelListResult> {
+    const rows = new Map<string, CodexModelListResult['data'][number]>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const result = parseModelListResult(await client.request('model/list', cursor ? { cursor } : {}));
+      for (const model of result.data) rows.set(model.id, model);
+      cursor = result.nextCursor;
+      if (!cursor) return { data: [...rows.values()] };
+      if (cursors.has(cursor)) break;
+      cursors.add(cursor);
+    }
+    throw new CodexAdapterError('adapter_protocol_error');
   }
 
   private async runCommand(args: string[]): Promise<string> {

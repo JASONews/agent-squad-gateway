@@ -151,6 +151,7 @@ describe('ClaudeProviderAdapter', () => {
     expect(h.specs[0]).toEqual(expect.objectContaining({ command: 'claude', cwd: providerRequest.workspace }));
     expect(h.specs[0]?.args).toEqual([
       '--print', '--safe-mode', '--disable-slash-commands',
+      '--setting-sources', '', '--settings', expect.any(String),
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--tools', '', '--permission-mode', 'dontAsk', '--no-chrome',
       '--system-prompt', API_PROVIDER_SYSTEM_INSTRUCTION,
@@ -160,6 +161,11 @@ describe('ClaudeProviderAdapter', () => {
     ]);
     expect(h.specs[0]?.args).not.toContain('--dangerously-skip-permissions');
     expect(h.specs[0]?.args).not.toContain('--bare');
+    const args = h.specs[0]!.args;
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({
+      disableAllHooks: true, permissions: { deny: ['Agent', 'Task'] },
+      enabledPlugins: { 'cc-plugin-agents-md@builtin': false },
+    });
     expect(JSON.stringify(h.specs[0]?.args)).not.toContain('Say hello.');
     expect(h.invocations()).toEqual([{
       kind: 'invocation',
@@ -246,6 +252,17 @@ describe('ClaudeProviderAdapter', () => {
       { type: 'structured_delta', delta: '{"type":"assistant_text","content":"Confirmed."}' },
       { type: 'completed' },
     ]);
+  });
+
+  it('returns only schema JSON from the output formatter, never thinking or surrounding narration', async () => {
+    const h = harness('native-schema');
+    expect(await collect(h.adapter.start(request({ outputSchema: OUTPUT_SCHEMA })))).toEqual([
+      { type: 'session_started', nativeSessionId: 'claude-session-1' },
+      { type: 'structured_delta', delta: '{"type":"assistant_text","content":"Confirmed."}' },
+      { type: 'completed' },
+    ]);
+    expect(await collect(h.adapter.start(request()))).toMatchObject([{ type: 'failed', code: 'adapter_protocol_error' }]);
+    expect(await collect(harness('unexpected-plugin').adapter.start(request()))).toMatchObject([{ type: 'failed', code: 'adapter_protocol_error' }]);
   });
 
   it('normalizes an error result without exposing adapter-facing Claude details', async () => {
@@ -348,7 +365,8 @@ describe('ClaudeProviderAdapter', () => {
         id: 'default',
         label: 'Claude Code default',
         effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'],
-      }],
+      }, { id: 'fable', label: 'Fable', effortOptions: ['high', 'max'] },
+      { id: 'custom', label: 'Custom', effortOptions: [] }],
       isolationLevel: 'best_effort',
       streamingMode: 'native',
       toolBridge: 'structured_output',
@@ -358,8 +376,15 @@ describe('ClaudeProviderAdapter', () => {
     expect(h.specs.map((spec) => [spec.command, spec.args])).toEqual([
       ['claude', ['--version']],
       ['claude', ['--help']],
+      ['claude', expect.arrayContaining(['--safe-mode', '--no-session-persistence', '--strict-mcp-config', '--tools', '', '--input-format', 'stream-json'])],
     ]);
     expect(h.invocations()).toHaveLength(0);
+  });
+
+  it('keeps a partial default option if initialization is unsupported', async () => {
+    expect(await harness('legacy-catalog').adapter.probeCapabilities()).toMatchObject({
+      available: true, modelOptions: [{ id: 'default' }], details: [expect.stringContaining('default alias')],
+    });
   });
 
   it('does not advertise availability when a required safe flag is missing', async () => {

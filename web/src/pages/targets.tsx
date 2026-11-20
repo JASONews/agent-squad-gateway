@@ -95,7 +95,7 @@ function modelChoicesFor(availability: CliAvailability[], cli: string): ModelCho
   const options = availabilityFor(availability, cli)?.capabilities.modelOptions ?? [];
   const seen = new Set<string>();
   return options.flatMap((option) => {
-    const value = cli === 'antigravity' ? option.label : option.id;
+    const value = option.id;
     if (seen.has(value)) return [];
     seen.add(value);
     return [{

@@ -5,6 +5,7 @@ import {
   renderProviderInput,
 } from '../provider-input.js';
 import { readBoundedLines } from '../process/line-reader.js';
+import { CLAUDE_CATALOG_ARGS, CLAUDE_CATALOG_INPUT, parseClaudeModels } from '../native-models.js';
 import {
   spawnManagedProcess,
   type ManagedProcess,
@@ -14,6 +15,7 @@ import type {
   ProviderAdapter,
   ProviderCapabilities,
   ProviderEvent,
+  ProviderModelOption,
   ProviderProbeRequest,
   ProviderRequest,
   ProviderResumeRequest,
@@ -21,17 +23,28 @@ import type {
 import {
   ClaudeAdapterError,
   hasStrictIsolationEvidence,
-  parseClaudeEvent,
+  createClaudeEventParser,
 } from './protocol.js';
 
 const COMMAND_OUTPUT_LIMIT_BYTES = 64 * 1024;
 const EMPTY_MCP_CONFIG = '{"mcpServers":{}}';
+const ISOLATED_SETTINGS = JSON.stringify({
+  disableAllHooks: true,
+  permissions: { deny: ['Agent', 'Task'] },
+  enabledPlugins: {
+    'cc-plugin-agents-md@builtin': false,
+    'cc-plugin-privacy@builtin': false,
+    'cc-plugin-telemetry@builtin': false,
+    'cc-plugin-plugin-authoring@builtin': false,
+  },
+});
+const SETTINGS_ARGS = ['--setting-sources', '', '--settings', ISOLATED_SETTINGS];
 const EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const REQUIRED_HELP_FLAGS = [
   '--print', '--safe-mode', '--disable-slash-commands', '--strict-mcp-config',
   '--mcp-config', '--tools', '--permission-mode', '--no-chrome', '--system-prompt',
   '--model', '--effort', '--output-format', '--include-partial-messages', '--verbose',
-  '--input-format', '--no-session-persistence', '--resume', '--json-schema',
+  '--input-format', '--no-session-persistence', '--resume', '--json-schema', '--settings', '--setting-sources',
 ];
 const CONFORMANCE_SCHEMA = {
   type: 'object',
@@ -67,23 +80,20 @@ interface ActiveRun {
 }
 
 function capabilities(
-  version: string,
+  metadata: { version: string; models: ProviderModelOption[]; partial: boolean },
   verified: boolean,
   isolationLevel: ProviderCapabilities['isolationLevel'],
   toolBridge: ProviderCapabilities['toolBridge'],
 ): ProviderCapabilities {
   return {
     available: true,
-    version,
+    version: metadata.version,
     verified,
     ...(verified ? { verifiedAt: new Date().toISOString() } : {}),
     modelSelection: true,
     effortSelection: true,
-    modelOptions: [{
-      id: 'default',
-      label: 'Claude Code default',
-      effortOptions: [...EFFORT_OPTIONS],
-    }],
+    modelOptions: metadata.models,
+    ...(metadata.partial ? { details: ['Installed Claude Code did not return its model catalog; only the default alias is shown.'] } : {}),
     isolationLevel,
     streamingMode: 'native',
     toolBridge,
@@ -163,13 +173,13 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
 
   async probeCapabilities(request: ProviderProbeRequest = { mode: 'static' }): Promise<ProviderCapabilities> {
     try {
-      const version = await this.staticMetadata();
+      const metadata = await this.staticMetadata();
       if (request.mode === 'static') {
-        return capabilities(version, false, 'best_effort', 'structured_output');
+        return capabilities(metadata, false, 'best_effort', 'structured_output');
       }
       const conformance = await this.verifyConformance(request);
       return capabilities(
-        version,
+        metadata,
         true,
         conformance.strictIsolation ? 'strict' : 'best_effort',
         conformance.schemaStream ? 'structured_output' : 'none',
@@ -197,6 +207,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
   private args(request: ProviderRequest, nativeSessionId: string | null): string[] {
     return [
       '--print', '--safe-mode', '--disable-slash-commands',
+      ...SETTINGS_ARGS,
       '--strict-mcp-config', '--mcp-config', EMPTY_MCP_CONFIG,
       '--tools', '', '--permission-mode', 'dontAsk', '--no-chrome',
       '--system-prompt', API_PROVIDER_SYSTEM_INSTRUCTION,
@@ -247,6 +258,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
     let nativeStateAdvanced = false;
     let terminal = false;
     let sawStructuredStream = false;
+    const parseEvent = createClaudeEventParser(request.outputSchema !== null);
     let cancellationRequested = false;
     const onAbort = () => {
       cancellationRequested = true;
@@ -272,13 +284,13 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
       await writeInput(managed, input);
       nativeStateAdvanced = true;
       for await (const line of readBoundedLines(managed.stdout)) {
-        const event = parseClaudeEvent(line);
+        const event = parseEvent(line);
         if (event === null) continue;
 
         if (event.type === 'system') {
           if (sessionId !== null) throw new ClaudeAdapterError('adapter_protocol_error');
           sessionId = event.session_id;
-          if (observation) observation.strictIsolation = hasStrictIsolationEvidence(event);
+          if (observation) observation.strictIsolation = hasStrictIsolationEvidence(event, request.outputSchema !== null);
           yield { type: 'session_started', nativeSessionId: sessionId };
           continue;
         }
@@ -287,6 +299,13 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
           throw new ClaudeAdapterError('adapter_protocol_error');
         }
         if (sessionId === null) throw new ClaudeAdapterError('adapter_protocol_error');
+
+        if (event.type === 'schema_delta') {
+          sawStructuredStream = true;
+          if (observation) observation.sawStructuredStream = true;
+          yield { type: 'structured_delta', delta: event.delta };
+          continue;
+        }
 
         if (event.type === 'stream_event') {
           if (request.outputSchema === null) {
@@ -347,7 +366,7 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
     }
   }
 
-  private async staticMetadata(): Promise<string> {
+  private async staticMetadata() {
     const versionOutput = await this.runCommand(['--version']);
     const helpOutput = await this.runCommand(['--help']);
     if (REQUIRED_HELP_FLAGS.some((flag) => !helpOutput.includes(flag))) {
@@ -355,16 +374,28 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
     }
     const version = versionOutput.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0];
     if (!version) throw new ClaudeAdapterError('adapter_protocol_error');
-    return version;
+    try {
+      const catalog = parseClaudeModels(await this.runCommand([...CLAUDE_CATALOG_ARGS, ...SETTINGS_ARGS], CLAUDE_CATALOG_INPUT));
+      if (catalog) return {
+        version, partial: false, models: catalog.map(({ id, label, efforts }) => ({
+          id, label, effortOptions: efforts ?? null,
+        })),
+      };
+    } catch { /* Preserve the default alias on older CLI versions. */ }
+    return {
+      version, partial: true,
+      models: [{ id: 'default', label: 'Claude Code default', effortOptions: [...EFFORT_OPTIONS] }],
+    };
   }
 
-  private async runCommand(args: string[]): Promise<string> {
+  private async runCommand(args: string[], input = ''): Promise<string> {
     const managed = this.spawnProcess({
       command: 'claude',
       args,
       cwd: this.launchCwd,
       env: { ...process.env },
     });
+    const timer = setTimeout(() => { void managed.interrupt(0).catch(() => undefined); }, 15_000);
     try {
       let output = '';
       const collect = (async () => {
@@ -375,12 +406,13 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
           }
         }
       })();
-      const [exit] = await Promise.all([managed.exited, collect]);
+      const [exit] = await Promise.all([managed.exited, collect, writeInput(managed, input)]);
       if (exit.code !== 0 || output.trim().length === 0) {
         throw Object.assign(new Error('adapter_process_error'), { code: 'adapter_process_error' });
       }
       return output.trim();
     } finally {
+      clearTimeout(timer);
       await disposeQuietly(managed);
     }
   }

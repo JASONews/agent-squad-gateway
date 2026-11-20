@@ -36,6 +36,7 @@ if (args.length === 1 && args[0] === '--version') {
     'Usage: agy [options]',
     '--sandbox',
     '--model',
+    ...(scenario === 'modern-catalog' ? ['--effort'] : []),
     '--print-timeout',
     '--conversation',
     '--print',
@@ -45,6 +46,11 @@ if (args.length === 1 && args[0] === '--version') {
   record({ kind: 'probe', args });
   process.stdin.resume();
   process.stdin.once('end', () => {
+    process.stderr.write('Fetching available models...\n');
+    if (scenario === 'modern-catalog') {
+      process.stdout.write('gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'.repeat(2));
+      return;
+    }
     process.stdout.write([
       'Available models:',
       '- Gemini 3.5 Flash (High)',

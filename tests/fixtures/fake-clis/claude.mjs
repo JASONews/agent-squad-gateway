@@ -10,6 +10,8 @@ let outputChain = Promise.resolve();
 const FIXED_FLAGS = [
   '--print',
   '--safe-mode',
+  '--settings',
+  '--setting-sources',
   '--disable-slash-commands',
   '--strict-mcp-config',
   '--mcp-config',
@@ -63,12 +65,12 @@ function emitInit() {
     type: 'system',
     subtype: 'init',
     session_id: sessionId(),
-    tools: [],
+    tools: scenario === 'native-schema' ? ['StructuredOutput'] : [],
     mcp_servers: [],
     slash_commands: [],
     skills: [],
-    agents: [],
-    plugins: [],
+    agents: scenario === 'native-schema' ? ['claude', 'Explore', 'general-purpose', 'Plan'] : [],
+    plugins: scenario === 'unexpected-plugin' ? [{ name: 'custom' }] : [],
     permissionMode: 'dontAsk',
   }, true);
 }
@@ -119,7 +121,27 @@ async function emitTurn() {
     return;
   }
 
+  writeLine({ type: 'system', subtype: 'ui_invalidate' });
   emitInit();
+  writeLine({ type: 'system', subtype: 'status', status: null, session_id: sessionId() });
+
+  if (scenario === 'native-schema') {
+    const emit = (event) => writeLine({ type: 'stream_event', session_id: sessionId(), event });
+    const call = { type: 'tool_use', id: 'schema-1', name: 'StructuredOutput' };
+    const output = { type: 'assistant_text', content: 'Confirmed.' };
+    emit({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } });
+    emit({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'private fixture' } });
+    emit({ type: 'content_block_stop', index: 0 });
+    emitTextDelta('Narration outside the schema');
+    emit({ type: 'content_block_start', index: 1, content_block: call });
+    emit({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(output) } });
+    emit({ type: 'content_block_stop', index: 1 });
+    writeLine({ type: 'assistant', session_id: sessionId(), message: { content: [{ ...call, input: output }] } });
+    writeLine({ type: 'user', session_id: sessionId(), message: { content: [{ type: 'tool_result', tool_use_id: call.id }] } });
+    emitResult({ structured_output: output });
+    await outputChain;
+    return;
+  }
 
   if (scenario.startsWith('unsafe-block:')) {
     const type = scenario.slice('unsafe-block:'.length);
@@ -185,6 +207,18 @@ if (args.length === 1 && args[0] === '--version') {
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => { stdin += chunk; });
   process.stdin.on('end', async () => {
+    if (stdin.startsWith('{"type":"control_request"')) {
+      const { request_id, request } = JSON.parse(stdin);
+      if (request.subtype !== 'initialize' || scenario === 'legacy-catalog') { process.exitCode = 2; return; }
+      console.log(JSON.stringify({ type: 'control_response', response: {
+        request_id, subtype: 'success', response: { models: [
+          { value: 'default', displayName: 'Claude Code default', supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
+          { value: 'fable', displayName: 'Fable', supportedEffortLevels: ['high', 'max'] },
+          { value: 'custom', displayName: 'Custom', supportsEffort: false },
+        ] },
+      } }));
+      return;
+    }
     record({ kind: 'invocation', args, stdin });
     await emitTurn();
   });

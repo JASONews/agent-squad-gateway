@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { renderProviderInput } from '../provider-input.js';
+import { agyModelArgs, parseAgyModels } from '../native-models.js';
 import {
   spawnManagedProcess,
   type ManagedProcess,
@@ -28,10 +29,8 @@ const REQUIRED_HELP_FLAGS = [
   '--conversation',
   '--print',
 ];
-const ANSI_ESCAPE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-
-export const ANTIGRAVITY_ARGV_WARNING = 'Because Antigravity 1.1.1 has no verified stdin prompt contract, prompt content is temporarily visible in local process argv.';
-export const ANTIGRAVITY_TOOL_BRIDGE_WARNING = 'Antigravity client tools use a Gateway JSON protocol because agy has no native output-schema flag; malformed model output is rejected.';
+export const ANTIGRAVITY_ARGV_WARNING = 'The Antigravity adapter passes the prompt in argv, temporarily visible to local processes.';
+export const ANTIGRAVITY_TOOL_BRIDGE_WARNING = 'Antigravity client tools use the Gateway JSON protocol; malformed model output is rejected.';
 
 const CONFORMANCE_OUTPUT_SCHEMA = {
   type: 'object',
@@ -58,6 +57,7 @@ interface ActiveRun {
 interface StaticMetadata {
   version: string;
   models: ProviderModelOption[];
+  supportsEffort: boolean;
 }
 
 class AntigravityAdapterError extends Error {
@@ -77,8 +77,8 @@ function capabilities(
     verified,
     ...(verified ? { verifiedAt: new Date().toISOString() } : {}),
     modelSelection: true,
-    effortSelection: false,
-    modelOptions: metadata.models.map((model) => ({ ...model, effortOptions: null })),
+    effortSelection: metadata.supportsEffort,
+    modelOptions: metadata.models,
     isolationLevel: 'best_effort',
     streamingMode: 'none',
     toolBridge: 'structured_output',
@@ -177,19 +177,6 @@ function boundedOutputCollector(
   };
 }
 
-function parseModels(output: string): ProviderModelOption[] {
-  const models: ProviderModelOption[] = [];
-  const seen = new Set<string>();
-  for (const rawLine of output.replace(ANSI_ESCAPE, '').split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^(?:[-*]|\d+[.)])\s+/, '');
-    if (line.length === 0 || /^(?:available\s+)?models?:?$/i.test(line) || seen.has(line)) continue;
-    seen.add(line);
-    models.push({ id: line, label: line, effortOptions: null });
-  }
-  if (models.length === 0) throw new AntigravityAdapterError('adapter_protocol_error');
-  return models;
-}
-
 export function renderAntigravityPrompt(request: Pick<ProviderRequest, 'input' | 'outputSchema'>): string {
   const transcript = renderProviderInput(request.input);
   const sections = [
@@ -268,8 +255,7 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
   ): string[] {
     return [
       '--sandbox',
-      '--model',
-      request.model,
+      ...agyModelArgs(request.model, request.effort),
       '--print-timeout',
       formatAgyTimeout(request.runTimeoutMs),
       ...(nativeSessionId ? ['--conversation', nativeSessionId] : []),
@@ -360,13 +346,17 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
     if (REQUIRED_HELP_FLAGS.some((flag) => !helpOutput.includes(flag))) {
       throw new AntigravityAdapterError('adapter_capability_unsupported');
     }
-    const modelsOutput = await this.runCommand(['models']);
+    const modelsOutput = await this.runCommand(['models'], true);
     const version = versionOutput.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0];
     if (!version) throw new AntigravityAdapterError('adapter_protocol_error');
-    return { version, models: parseModels(modelsOutput) };
+    const models = parseAgyModels(modelsOutput).map(({ id, label }) => ({
+      id, label: label ?? id, effortOptions: null,
+    }));
+    if (!models.length) throw new AntigravityAdapterError('adapter_protocol_error');
+    return { version, models, supportsEffort: helpOutput.includes('--effort') };
   }
 
-  private async runCommand(args: string[]): Promise<string> {
+  private async runCommand(args: string[], stdoutOnly = false): Promise<string> {
     const managed = this.spawnProcess({
       command: this.command,
       args,
@@ -382,7 +372,7 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
       if (exit.code !== 0) {
         throw Object.assign(new Error('adapter_process_error'), { code: 'adapter_process_error' });
       }
-      const output = [stdout.value().trim(), stderr.value().trim()].filter(Boolean).join('\n');
+      const output = stdoutOnly ? stdout.value() : [stdout.value(), stderr.value()].join('\n');
       if (output.trim().length === 0) {
         throw new AntigravityAdapterError('adapter_protocol_error');
       }
@@ -401,7 +391,7 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
       runId: `antigravity-conformance-start-${Date.now()}`,
       targetId: request.targetId,
       model: request.model,
-      effort: null,
+      effort: request.effort,
       workspace: request.workspace,
       input: [{
         role: 'user',

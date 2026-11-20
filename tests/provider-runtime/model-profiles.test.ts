@@ -34,7 +34,7 @@ describe('Gateway model profiles', () => {
       'max',
     );
 
-    expect(OFFICIAL_GATEWAY_MODEL_PROFILE_CATALOG_VERSION).toBe(1);
+    expect(OFFICIAL_GATEWAY_MODEL_PROFILE_CATALOG_VERSION).toBe(2);
     expect(profile).toMatchObject({
       source: 'official_default',
       selectedEffort: 'max',

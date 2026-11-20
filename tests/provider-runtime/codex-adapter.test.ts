@@ -41,7 +41,7 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
-function harness(scenario = 'structured'): Harness {
+function harness(scenario = 'structured', version = () => '0.1.0-test'): Harness {
   const directory = mkdtempSync(join(tmpdir(), 'asq-codex-adapter-'));
   const recordPath = join(directory, 'requests.jsonl');
   const specs: ManagedProcessSpec[] = [];
@@ -53,7 +53,7 @@ function harness(scenario = 'structured'): Harness {
     const managed = isVersion || isHelp
       ? spawnManagedProcess({
           command: process.execPath,
-          args: ['-e', `process.stdout.write(${JSON.stringify(isVersion ? 'codex-cli 0.1.0-test\\n' : 'Usage: codex app-server --stdio\\n')})`],
+          args: ['-e', `process.stdout.write(${JSON.stringify(isVersion ? `codex-cli ${version()}\n` : 'Usage: codex app-server --stdio\\n')})`],
           cwd: process.cwd(),
           env: process.env,
         })
@@ -430,6 +430,38 @@ describe('CodexProviderAdapter', () => {
     ]);
     expect(h.requests().some((entry) => entry.method === 'turn/start')).toBe(false);
     expect(findRequest(h, 'model/list')).toBeDefined();
+  });
+
+  it('follows model cursors, filters hidden and duplicate IDs and preserves new efforts', async () => {
+    const h = harness('paged-catalog');
+    expect(await h.adapter.probeCapabilities()).toMatchObject({
+      available: true, modelOptions: [
+        { id: 'first', label: 'first', effortOptions: null },
+        { id: 'second', label: 'second', effortOptions: ['ultra'] },
+      ],
+    });
+    expect(h.requests().filter((r) => r.method === 'model/list').map((r) => r.params)).toEqual([{}, { cursor: 'page-2' }]);
+  });
+
+  it('rejects a repeated catalog cursor without looping', async () => {
+    expect(await harness('repeated-cursor').adapter.probeCapabilities()).toMatchObject({
+      available: false, error: 'adapter_protocol_error',
+    });
+  });
+
+  it('scans the upgraded binary without interrupting a turn on the old server', async () => {
+    let version = '0.154.0';
+    const h = harness('text', () => version);
+    expect((await h.adapter.probeCapabilities()).version).toBe(version);
+    const running = h.adapter.start(request())[Symbol.asyncIterator]();
+    expect((await running.next()).value?.type).toBe('session_started');
+    version = '0.171.0';
+    expect((await h.adapter.probeCapabilities()).version).toBe(version);
+    expect((await h.adapter.probeCapabilities()).version).toBe(version);
+    expect(h.specs.filter((spec) => spec.args.join(' ') === 'app-server --stdio')).toHaveLength(2);
+    const events = [];
+    for (let next = await running.next(); !next.done; next = await running.next()) events.push(next.value.type);
+    expect(events.at(-1)).toBe('completed');
   });
 
   it('conformance performs one schema-constrained start and resume', async () => {

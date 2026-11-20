@@ -88,6 +88,8 @@ agent-squad-gateway open
 只允许本机访问时，请把 `address` 改为 `127.0.0.1`。当管理界面可能被不可信网络访问时，
 请把 `web_ui_auth` 改为 `token`。修改后需要重启 Gateway。
 
+升级 CLI 后，点击「扫描 CLI」刷新当前账号可用的模型。Codex 和 Claude Code 会返回各模型支持的推理档位；Antigravity 会返回包含档位的完整变体 ID。扫描不会自动向 API 客户端开放新模型。
+
 Gateway 为 Codex、OpenCode、Antigravity、Claude Code、Cursor Agent 和 Kimi Code
 发现的模型维护参考能力画像。Target 编辑器会显示优势、局限、适用任务、成本/延迟等级以及
 不同 reasoning effort 的建议。用户可以通过精确模型 ID 或 `*` glob 覆盖或补充画像：

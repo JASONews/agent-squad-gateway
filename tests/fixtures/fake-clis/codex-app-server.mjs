@@ -144,6 +144,7 @@ function emitTurn(threadId, turnId) {
 
   if (scenario === 'modern-notifications') {
     notification('mcpServer/startupStatus/updated', { server: 'fixture', status: 'ready' });
+    notification('account/updated', { authMode: 'chatgpt' });
     notification('thread/status/changed', { threadId, status: { type: 'active' } });
     notification('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
     notification('warning', { message: 'fixture warning' });
@@ -207,6 +208,8 @@ function emitTurn(threadId, turnId) {
         item: { id: 'item_1', type: 'agentMessage' },
       });
       notification('thread/tokenUsage/updated', { threadId, tokenUsage: { total: 1 } });
+      notification('turn/moderationMetadata', { threadId, turnId });
+      notification('thread/readState/changed', { threadId });
       notification('account/rateLimits/updated', { rateLimits: {} });
       notification('thread/status/changed', { threadId, status: { type: 'idle' } });
     }, deltas.length * 8 + 4);
@@ -239,6 +242,12 @@ function handle(message) {
   if (!requireInitialized(id)) return;
 
   if (method === 'model/list') {
+    if (scenario === 'paged-catalog' || scenario === 'repeated-cursor') {
+      return response(id, params.cursor ? {
+        data: [{ id: 'first' }, { id: 'second', supportedReasoningEfforts: [{ reasoningEffort: 'ultra' }] }],
+        nextCursor: scenario === 'repeated-cursor' ? 'page-2' : null,
+      } : { data: [{ id: 'first' }, { id: 'internal', hidden: true }], nextCursor: 'page-2' });
+    }
     response(id, {
       data: [
         {

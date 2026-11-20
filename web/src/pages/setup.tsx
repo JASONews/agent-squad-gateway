@@ -32,16 +32,12 @@ function suggestionsFor(entries: CliAvailability[]): TargetSuggestion[] {
   return entries.flatMap((availability) => {
     const { cli, capabilities } = availability;
     if (!capabilities.available || !capabilities.modelOptions) return [];
-    if (cli === 'claude') {
-      const option = capabilities.modelOptions.find((candidate) => candidate.id === 'default');
-      return option ? [{ id: 'claude-default-max', cli, label: `${option.label} / max`, nativeModel: 'default', effort: 'max', availability }] : [];
-    }
-    if (cli !== 'codex' && cli !== 'cursor' && cli !== 'opencode' && cli !== 'antigravity') return [];
+    if (!['claude', 'codex', 'cursor', 'opencode', 'antigravity'].includes(cli)) return [];
     return capabilities.modelOptions.map((option) => {
-      const effort = cli === 'codex'
+      const effort = cli === 'codex' || cli === 'claude'
         ? option.effortOptions?.includes('max') ? 'max' : option.effortOptions?.at(-1) ?? null
         : null;
-      const nativeModel = cli === 'antigravity' ? option.label : option.id;
+      const nativeModel = option.id;
       return {
         id: slug([cli, nativeModel, effort].filter(Boolean).join('-')),
         cli,

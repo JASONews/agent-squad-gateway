@@ -215,19 +215,18 @@ describe('AntigravityProviderAdapter', () => {
     ]);
   });
 
-  it('passes null timeout as 8760h and ignores a separate effort value', async () => {
+  it('passes a base model with separate effort before the prompt', async () => {
     const h = harness();
     await collect(h.adapter.start(request({
       workspace: h.workspace,
       runTimeoutMs: null,
-      effort: 'maximum',
+      model: 'gemini-4-neon', effort: 'xhigh',
     })));
     const args = h.records().find((entry) => entry.kind === 'invocation')?.args ?? [];
 
     expect(args.slice(0, args.indexOf('--print'))).toEqual([
-      '--sandbox', '--model', 'Gemini 3.5 Flash (High)', '--print-timeout', '8760h',
+      '--sandbox', '--model', 'gemini-4-neon', '--effort', 'xhigh', '--print-timeout', '8760h',
     ]);
-    expect(args).not.toContain('--effort');
   });
 
   it('resumes the exact conversation before --print and keeps the supplied ID', async () => {
@@ -395,6 +394,15 @@ describe('AntigravityProviderAdapter', () => {
       ['agy', ['models']],
     ]);
     expect(h.records().filter((entry) => entry.kind === 'invocation')).toHaveLength(0);
+  });
+
+  it('separates model IDs from labels and ignores scan diagnostics', async () => {
+    const h = harness('modern-catalog');
+    expect(await h.adapter.probeCapabilities()).toMatchObject({
+      effortSelection: true, modelOptions: [
+        { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', effortOptions: null },
+      ],
+    });
   });
 
   it('conformance verifies the Gateway JSON bridge on both start and resume', async () => {

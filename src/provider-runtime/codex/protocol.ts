@@ -11,7 +11,7 @@ export type CodexRequest =
         } | null;
       };
     }
-  | { method: 'model/list'; id: number; params: Record<string, never> }
+  | { method: 'model/list'; id: number; params: { cursor?: string } }
   | { method: 'thread/start'; id: number; params: Record<string, unknown> }
   | { method: 'thread/resume'; id: number; params: Record<string, unknown> }
   | { method: 'turn/start'; id: number; params: Record<string, unknown> }
@@ -48,6 +48,7 @@ export type CodexNotification =
   | { method: 'error'; params: unknown };
 
 export const CODEX_IGNORED_NOTIFICATION_METHODS = [
+  'account/updated',
   'account/rateLimits/updated',
   'hook/completed',
   'hook/started',
@@ -57,9 +58,11 @@ export const CODEX_IGNORED_NOTIFICATION_METHODS = [
   'mcpServer/startupStatus/updated',
   'remoteControl/status/changed',
   'thread/goal/cleared',
+  'thread/readState/changed',
   'thread/started',
   'thread/status/changed',
   'thread/tokenUsage/updated',
+  'turn/moderationMetadata',
   'turn/started',
   'warning',
 ] as const;
@@ -75,6 +78,7 @@ export interface CodexTurnResult {
 }
 
 export interface CodexModelListResult {
+  nextCursor?: string;
   data: Array<{
     id: string;
     displayName: string;
@@ -172,22 +176,26 @@ export function parseModelListResult(value: unknown): CodexModelListResult {
   if (!isRecord(value) || !Array.isArray(value.data)) {
     throw new CodexAdapterError('adapter_protocol_error');
   }
-  const data = value.data.map((model) => {
-    if (!isRecord(model) || !hasString(model, 'id') || !hasString(model, 'displayName')) {
+  const data = value.data.flatMap((model) => {
+    if (!isRecord(model) || !hasString(model, 'id')) {
       throw new CodexAdapterError('adapter_protocol_error');
     }
+    if (model.hidden === true) return [];
     const efforts = parseReasoningEfforts(model.supportedReasoningEfforts);
-    return {
+    return [{
       id: model.id as string,
-      displayName: model.displayName as string,
+      displayName: (hasString(model, 'displayName') ? model.displayName : model.id) as string,
       supportedReasoningEfforts: efforts,
-    };
+    }];
   });
-  return { data };
+  if (value.nextCursor != null && typeof value.nextCursor !== 'string') {
+    throw new CodexAdapterError('adapter_protocol_error');
+  }
+  return { data, ...(value.nextCursor ? { nextCursor: value.nextCursor } : {}) };
 }
 
 function parseReasoningEfforts(value: unknown): string[] | null {
-  if (value === null) return null;
+  if (value == null) return null;
   if (!Array.isArray(value)) throw new CodexAdapterError('adapter_protocol_error');
   return value.map((effort) => {
     if (typeof effort === 'string' && effort.length > 0) return effort;

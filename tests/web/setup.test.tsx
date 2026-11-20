@@ -156,7 +156,7 @@ describe('Gateway first-run setup', () => {
     availability = [
       ...structuredClone(baseAvailability),
       { ...structuredClone(baseAvailability[0]!), cli: 'opencode', capabilities: { ...structuredClone(baseAvailability[0]!.capabilities), modelOptions: [{ id: 'anthropic/claude-sonnet', label: 'anthropic/claude-sonnet', effortOptions: null }] } },
-      { ...structuredClone(baseAvailability[0]!), cli: 'claude', capabilities: { ...structuredClone(baseAvailability[0]!.capabilities), modelOptions: [{ id: 'default', label: 'Claude Code default', effortOptions: ['low', 'max'] }] } },
+      { ...structuredClone(baseAvailability[0]!), cli: 'claude', capabilities: { ...structuredClone(baseAvailability[0]!.capabilities), modelOptions: [{ id: 'default', label: 'Claude Code default', effortOptions: ['low', 'max'] }, { id: 'fable', label: 'Fable', effortOptions: ['high'] }] } },
       { ...structuredClone(baseAvailability[0]!), cli: 'cursor', capabilities: { ...structuredClone(baseAvailability[0]!.capabilities), effortSelection: false, modelOptions: [{ id: 'gpt-5.6-sol-max', label: 'GPT-5.6 Sol 1M Max', effortOptions: null }] } },
       { ...structuredClone(baseAvailability[0]!), cli: 'antigravity', capabilities: { ...structuredClone(baseAvailability[0]!.capabilities), effortSelection: false, modelOptions: [{ id: 'short-id', label: 'Gemini 3.5 Pro (High)', effortOptions: null }] } },
     ];
@@ -168,20 +168,22 @@ describe('Gateway first-run setup', () => {
       'codex-gpt-5.6-max',
       'opencode-anthropic-claude-sonnet',
       'claude-default-max',
+      'claude-fable-high',
       'cursor-gpt-5.6-sol-max',
-      'antigravity-gemini-3.5-pro-high',
+      'antigravity-short-id',
     ];
     for (const id of ids) await user.click(await screen.findByRole('switch', { name: `Select ${id}` }));
     await user.click(screen.getByRole('button', { name: 'Create selected targets' }));
-    await waitFor(() => expect(requests.filter((request) => request.path === '/admin/targets')).toHaveLength(5));
+    await waitFor(() => expect(requests.filter((request) => request.path === '/admin/targets')).toHaveLength(6));
 
     const targetBodies = requests.filter((request) => request.path === '/admin/targets').map((request) => request.body as Record<string, unknown>);
     expect(targetBodies).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'codex-gpt-5.6-max', native_model: 'gpt-5.6', reasoning_effort: 'max' }),
       expect.objectContaining({ id: 'opencode-anthropic-claude-sonnet', native_model: 'anthropic/claude-sonnet', reasoning_effort: null }),
       expect.objectContaining({ id: 'claude-default-max', native_model: 'default', reasoning_effort: 'max' }),
+      expect.objectContaining({ id: 'claude-fable-high', native_model: 'fable', reasoning_effort: 'high' }),
       expect.objectContaining({ id: 'cursor-gpt-5.6-sol-max', native_model: 'gpt-5.6-sol-max', reasoning_effort: null }),
-      expect.objectContaining({ id: 'antigravity-gemini-3.5-pro-high', native_model: 'Gemini 3.5 Pro (High)', reasoning_effort: null }),
+      expect.objectContaining({ id: 'antigravity-short-id', native_model: 'short-id', reasoning_effort: null }),
     ]));
     for (const body of targetBodies) {
       expect(body).not.toHaveProperty('enabled');
