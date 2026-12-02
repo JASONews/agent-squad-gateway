@@ -60,7 +60,7 @@ const runTimeoutPresets: NumberPreset[] = [
 interface ModelChoice {
   value: string;
   label: string;
-  effortOptions: string[];
+  effortOptions: string[] | null;
   profile?: ModelCapabilityProfile;
 }
 
@@ -101,7 +101,7 @@ function modelChoicesFor(availability: CliAvailability[], cli: string): ModelCho
     return [{
       value,
       label: option.label,
-      effortOptions: option.effortOptions ?? [],
+      effortOptions: option.effortOptions ?? null,
       ...(option.profile === undefined ? {} : { profile: option.profile }),
     }];
   });
@@ -109,6 +109,12 @@ function modelChoicesFor(availability: CliAvailability[], cli: string): ModelCho
 
 function preferredEffort(options: string[]): string {
   return options.includes('max') ? 'max' : options.at(-1) ?? '';
+}
+
+function selectedEffort(cli: string, model?: ModelChoice): string {
+  if (cli === 'antigravity' && model && model.effortOptions !== null
+    && model.effortOptions.length <= 1) return '';
+  return preferredEffort(model?.effortOptions ?? []);
 }
 
 function effectiveModelProfile(
@@ -197,7 +203,7 @@ function stateFor(target: InvocationTarget | null, availability: CliAvailability
     const cli = initialCli(availability);
     const scanned = availabilityFor(availability, cli);
     const model = modelChoicesFor(availability, cli)[0];
-    const reasoningEffort = preferredEffort(model?.effortOptions ?? []);
+    const reasoningEffort = selectedEffort(cli, model);
     return {
       id: model ? proposal(cli, model.value, reasoningEffort) : '',
       aliases: '',
@@ -336,14 +342,22 @@ function TargetEditor({
   const customModel = forceCustomModel || modelChoices.length === 0
     || (form.nativeModel.length > 0 && selectedModel === undefined);
   const effortOptions = selectedModel?.effortOptions ?? [];
-  const customEffort = forceCustomEffort || (form.reasoningEffort.length > 0
-    && !effortOptions.includes(form.reasoningEffort));
+  const antigravityEffortLocked = form.cli === 'antigravity'
+    && selectedModel?.effortOptions !== null
+    && selectedModel?.effortOptions !== undefined
+    && selectedModel.effortOptions.length <= 1;
+  const fixedAntigravityEffort = antigravityEffortLocked
+    ? selectedModel.effortOptions?.[0] ?? ''
+    : null;
+  const customEffort = !antigravityEffortLocked
+    && (forceCustomEffort || (form.reasoningEffort.length > 0
+      && !effortOptions.includes(form.reasoningEffort)));
   const targetProfileStillApplies = target !== null
     && form.cli === target.cli
     && form.nativeModel === target.nativeModel
     && form.reasoningEffort === (target.reasoningEffort ?? '');
   const selectedProfile = selectedModel?.profile
-    ? effectiveModelProfile(selectedModel.profile, form.reasoningEffort)
+    ? effectiveModelProfile(selectedModel.profile, fixedAntigravityEffort ?? form.reasoningEffort)
     : targetProfileStillApplies
       ? target.modelProfile
       : undefined;
@@ -354,7 +368,7 @@ function TargetEditor({
   if (!form.nativeModel.trim()) validationErrors.push('Select a native model or enter a custom model.');
   if (!targetIdPattern.test(form.id)) validationErrors.push('Enter a canonical ID using lowercase letters, numbers, dots, underscores, or hyphens.');
   else if (!identifiersValid) validationErrors.push('Aliases must be unique and different from the canonical ID.');
-  if (forceCustomEffort && !form.reasoningEffort.trim()) validationErrors.push('Enter a custom reasoning effort or select Provider default.');
+  if (!antigravityEffortLocked && forceCustomEffort && !form.reasoningEffort.trim()) validationErrors.push('Enter a custom reasoning effort or select Provider default.');
   if (!positiveInteger(form.maxConcurrency)) validationErrors.push('Max concurrency must be a positive whole number.');
   if (!nonNegativeInteger(form.maxQueue)) validationErrors.push('Max queue must be zero or a positive whole number.');
   if (!positiveInteger(form.queueTimeoutMs)) validationErrors.push('Queue timeout must be a positive whole number of milliseconds.');
@@ -373,7 +387,9 @@ function TargetEditor({
           aliases,
           cli: form.cli,
           native_model: form.nativeModel.trim(),
-          reasoning_effort: form.reasoningEffort.trim() || null,
+          reasoning_effort: antigravityEffortLocked
+            ? null
+            : form.reasoningEffort.trim() || null,
           ...(target ? { enabled: form.enabled } : {}),
           isolation_level: workspaceMode === 'fixed' ? 'best_effort' : form.isolationLevel,
           streaming_mode: form.streamingMode,
@@ -406,7 +422,7 @@ function TargetEditor({
   const selectCli = (cli: string) => {
     const scanned = availabilityFor(availability, cli);
     const model = modelChoicesFor(availability, cli)[0];
-    const reasoningEffort = preferredEffort(model?.effortOptions ?? []);
+    const reasoningEffort = selectedEffort(cli, model);
     setForceCustomModel(false);
     setForceCustomEffort(false);
     setForm((current) => {
@@ -432,7 +448,7 @@ function TargetEditor({
     const model = modelChoices.find((choice) => choice.value === value);
     setForceCustomModel(false);
     setForceCustomEffort(false);
-    setIdentity({ nativeModel: value, reasoningEffort: preferredEffort(model?.effortOptions ?? []) });
+    setIdentity({ nativeModel: value, reasoningEffort: selectedEffort(form.cli, model) });
   };
   const selectEffort = (value: string) => {
     if (value === customChoice) {
@@ -483,11 +499,17 @@ function TargetEditor({
           <input required value={form.nativeModel} onChange={(event) => setIdentity({ nativeModel: event.target.value })} />
         </Field> : null}
         <Field label={t('Reasoning effort')} requirement="optional">
-          <select value={customEffort ? customChoice : form.reasoningEffort} onChange={(event) => selectEffort(event.target.value)}>
-            <option value="">{t('Provider default')}</option>
-            {effortOptions.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
-            <option value={customChoice}>{t('Custom...')}</option>
-          </select>
+          {antigravityEffortLocked
+            ? <select value={fixedAntigravityEffort ?? ''} disabled>
+                <option value={fixedAntigravityEffort ?? ''}>
+                  {fixedAntigravityEffort || t('N/A (provider default)')}
+                </option>
+              </select>
+            : <select value={customEffort ? customChoice : form.reasoningEffort} onChange={(event) => selectEffort(event.target.value)}>
+                <option value="">{t('Provider default')}</option>
+                {effortOptions.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                <option value={customChoice}>{t('Custom...')}</option>
+              </select>}
         </Field>
         {customEffort ? <Field label={t('Custom reasoning effort')} requirement="required">
           <input required value={form.reasoningEffort} onChange={(event) => setIdentity({ reasoningEffort: event.target.value })} />

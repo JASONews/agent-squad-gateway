@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildToolOutputSchema, StructuredEnvelopeDecoder } from '../../src/extensions/openai/tools.js';
 import {
   ANTIGRAVITY_ARGV_WARNING,
   ANTIGRAVITY_TOOL_BRIDGE_WARNING,
@@ -49,6 +50,7 @@ interface Harness {
   workspace: string;
   specs: ManagedProcessSpec[];
   records(): RecordEntry[];
+  setScenario(scenario: string): void;
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -58,6 +60,7 @@ afterEach(async () => {
 });
 
 function harness(scenario = 'text'): Harness {
+  let currentScenario = scenario;
   const directory = mkdtempSync(join(tmpdir(), 'asq-agy-adapter-'));
   const home = join(directory, 'home');
   const workspace = join(directory, 'workspace');
@@ -74,7 +77,7 @@ function harness(scenario = 'text'): Harness {
       cwd: spec.cwd,
       env: {
         ...process.env,
-        FAKE_AGY_SCENARIO: scenario,
+        FAKE_AGY_SCENARIO: currentScenario,
         FAKE_AGY_RECORD: recordPath,
         FAKE_AGY_HOME: home,
         FAKE_AGY_CONVERSATION: START_CONVERSATION,
@@ -95,6 +98,7 @@ function harness(scenario = 'text'): Harness {
     home,
     workspace,
     specs,
+    setScenario(value) { currentScenario = value; },
     records: () => {
       try {
         return readFileSync(recordPath, 'utf8').trim().split('\n')
@@ -188,7 +192,7 @@ describe('Antigravity conversation lookup', () => {
 });
 
 describe('AntigravityProviderAdapter', () => {
-  it('keeps every flag before --print so the prompt is a clean final argument', async () => {
+  it('keeps the legacy text fallback and a clean final prompt when JSON is unavailable', async () => {
     const h = harness();
     const input = [{ role: 'user' as const, content: 'Say hello.' }];
     const events = await collect(h.adapter.start(request({
@@ -208,12 +212,120 @@ describe('AntigravityProviderAdapter', () => {
       outputSchema: null,
     })]);
     expect(args).not.toContain('--effort');
+    expect(args).not.toContain('--output-format');
+    expect(args).not.toContain('--disable-slash-commands');
+    expect(args).not.toContain('--json-schema');
     expect(events).toEqual([
       { type: 'session_started', nativeSessionId: START_CONVERSATION },
       { type: 'text_delta', delta: 'final answer' },
       { type: 'completed' },
     ]);
+    expect(getAntigravityConversationId(h.home, h.workspace)).toBe(START_CONVERSATION);
   });
+
+  it('uses the modern JSON envelope for a fresh conversation without a cache', async () => {
+    const h = harness('modern');
+    const providerRequest = request({ workspace: h.workspace });
+    const events = await collect(h.adapter.start(providerRequest));
+    const args = h.records().find((entry) => entry.kind === 'invocation')?.args ?? [];
+
+    expect(args.slice(0, args.indexOf('--print'))).toEqual([
+      '--sandbox', '--disable-slash-commands',
+      '--model', 'Gemini 3.5 Flash (High)',
+      '--print-timeout', '20m',
+      '--output-format', 'json',
+    ]);
+    expect(args.at(-1)).toBe(renderAntigravityPrompt(providerRequest));
+    expect(events).toEqual([
+      { type: 'session_started', nativeSessionId: START_CONVERSATION },
+      { type: 'text_delta', delta: 'final answer' },
+      { type: 'completed' },
+    ]);
+    expect(getAntigravityConversationId(h.home, h.workspace)).toBeNull();
+  });
+
+  it('resumes the exact modern conversation and returns the native final object without preceding drafts', async () => {
+    const h = harness('modern');
+    const outputSchema = {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        type: { const: 'assistant_text' },
+        content: { type: 'string' },
+      },
+      required: ['type', 'content'],
+    };
+    const providerRequest = {
+      ...request({ runId: 'run_modern_resume', workspace: h.workspace, outputSchema }),
+      nativeSessionId: RESUME_CONVERSATION,
+    } satisfies ProviderResumeRequest;
+    const events = await collect(h.adapter.resume(providerRequest));
+    const args = h.records().find((entry) => entry.kind === 'invocation')?.args ?? [];
+
+    expect(args.slice(args.indexOf('--conversation'), args.indexOf('--print'))).toEqual([
+      '--conversation', RESUME_CONVERSATION,
+      '--output-format', 'json',
+      '--json-schema', JSON.stringify(outputSchema),
+    ]);
+    expect(args.at(-1)).toBe(renderAntigravityPrompt(providerRequest, true));
+    expect(args).not.toContain('--tools');
+    expect(events).toEqual([
+      { type: 'session_started', nativeSessionId: RESUME_CONVERSATION },
+      {
+        type: 'structured_delta',
+        delta: '{"type":"assistant_text","content":"final answer"}',
+      },
+      { type: 'completed' },
+    ]);
+    expect(getAntigravityConversationId(h.home, h.workspace)).toBeNull();
+  });
+
+  it('keeps client tool unions in the prompt while using the native JSON conversation ID', async () => {
+    const h = harness('modern');
+    const outputSchema = buildToolOutputSchema([{ type: 'function', function: {
+      name: 'choose_color', parameters: {
+        type: 'object', properties: { name: { type: 'string' } }, required: ['name'],
+      },
+    } }], 'required')!;
+    const providerRequest = request({ workspace: h.workspace, outputSchema });
+    const events = await collect(h.adapter.start(providerRequest));
+    const args = h.records().find((entry) => entry.kind === 'invocation')?.args ?? [];
+    expect(args).toContain('--output-format');
+    expect(args).not.toContain('--json-schema');
+    expect(args.at(-1)).toBe(renderAntigravityPrompt(providerRequest));
+    expect(events[0]).toEqual({ type: 'session_started', nativeSessionId: START_CONVERSATION });
+    const decoder = new StructuredEnvelopeDecoder(outputSchema);
+    for (const event of events) if (event.type === 'structured_delta') decoder.push(event.delta);
+    expect(decoder.finish()).toMatchObject({
+      type: 'tool_calls', toolCalls: [{ name: 'choose_color', arguments: { name: 'blue' } }],
+    });
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it.each(['modern-wrong-id', 'modern-malformed', 'modern-missing-structured'])(
+    'fails closed for %s output instead of falling back to the cache',
+    async (scenario) => {
+      const h = harness(scenario);
+      writeConversationCache(h.home, { [realpathSync(h.workspace)]: START_CONVERSATION });
+      const outputSchema = scenario === 'modern-missing-structured'
+        ? {
+            type: 'object',
+            properties: { type: { type: 'string' }, content: { type: 'string' } },
+          }
+        : null;
+      const events = await collect(h.adapter.resume({
+        ...request({ workspace: h.workspace, outputSchema }),
+        nativeSessionId: RESUME_CONVERSATION,
+      }));
+
+      expect(events).toEqual([{
+        type: 'failed',
+        code: 'adapter_protocol_error',
+        message: 'Antigravity provider protocol error',
+        nativeStateAdvanced: true,
+      }]);
+    },
+  );
 
   it('passes a base model with separate effort before the prompt', async () => {
     const h = harness();
@@ -346,6 +458,40 @@ describe('AntigravityProviderAdapter', () => {
     }]);
   });
 
+  it('does not probe or spawn when the request is already cancelled', async () => {
+    const h = harness('modern');
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(collect(h.adapter.start(request({
+      workspace: h.workspace,
+      signal: controller.signal,
+    })))).resolves.toEqual([{ type: 'cancelled' }]);
+    expect(h.specs).toHaveLength(0);
+  });
+
+  it('interrupts capability probing when cancellation arrives before the turn starts', async () => {
+    const h = harness('cancel-probe');
+    const controller = new AbortController();
+    const pending = collect(h.adapter.start(request({
+      workspace: h.workspace,
+      signal: controller.signal,
+    })));
+    await waitFor(
+      () => h.records().some((entry) => entry.kind === 'probe'),
+      'Antigravity capability probe',
+    );
+    controller.abort();
+
+    await expect(pending).resolves.toEqual([{ type: 'cancelled' }]);
+    expect(h.records().filter((entry) => entry.kind === 'invocation')).toHaveLength(0);
+    await waitFor(
+      () => h.records().some((entry) => entry.kind === 'signal'),
+      'Antigravity probe SIGINT record',
+    );
+    expect(h.records()).toContainEqual({ kind: 'signal', signal: 'SIGINT' });
+  });
+
   it('interrupts the process when the request signal aborts', async () => {
     const h = harness('cancel');
     const controller = new AbortController();
@@ -378,7 +524,11 @@ describe('AntigravityProviderAdapter', () => {
       modelSelection: true,
       effortSelection: false,
       modelOptions: [
-        { id: 'Gemini 3.5 Flash (High)', label: 'Gemini 3.5 Flash (High)', effortOptions: null },
+        {
+          id: 'Gemini 3.5 Flash (High)',
+          label: 'Gemini 3.5 Flash (High)',
+          effortOptions: ['high'],
+        },
         { id: 'Claude Sonnet 4.6 (Thinking)', label: 'Claude Sonnet 4.6 (Thinking)', effortOptions: null },
       ],
       isolationLevel: 'best_effort',
@@ -400,13 +550,37 @@ describe('AntigravityProviderAdapter', () => {
     const h = harness('modern-catalog');
     expect(await h.adapter.probeCapabilities()).toMatchObject({
       effortSelection: true, modelOptions: [
-        { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', effortOptions: null },
+        { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', effortOptions: ['xhigh'] },
+        { id: 'Orchestrator', label: 'Orchestrator', effortOptions: [] },
       ],
     });
   });
 
-  it('conformance verifies the Gateway JSON bridge on both start and resume', async () => {
+  it('caches help by version and refreshes advertised flags after an upgrade', async () => {
     const h = harness();
+    await collect(h.adapter.start(request({ workspace: h.workspace, runId: 'run_legacy' })));
+    await collect(h.adapter.resume({
+      ...request({ workspace: h.workspace, runId: 'run_legacy_resume' }),
+      nativeSessionId: RESUME_CONVERSATION,
+    }));
+    h.setScenario('modern');
+    await h.adapter.probeCapabilities();
+    await collect(h.adapter.resume({
+      ...request({ workspace: h.workspace, runId: 'run_modern_resume' }),
+      nativeSessionId: RESUME_CONVERSATION,
+    }));
+
+    const probes = h.records().filter((entry) => entry.kind === 'probe');
+    expect(probes.filter((entry) => entry.args?.[0] === '--version')).toHaveLength(2);
+    expect(probes.filter((entry) => entry.args?.[0] === '--help')).toHaveLength(2);
+    const invocations = h.records().filter((entry) => entry.kind === 'invocation');
+    expect(invocations[1]?.args).not.toContain('--output-format');
+    expect(invocations[2]?.args).toContain('--output-format');
+    expect(invocations[2]?.args).toContain('--disable-slash-commands');
+  });
+
+  it('conformance verifies the Gateway JSON bridge on both start and resume', async () => {
+    const h = harness('modern');
     const capabilities = await h.adapter.probeCapabilities({
       mode: 'conformance',
       targetId: 'antigravity-test',
@@ -428,8 +602,11 @@ describe('AntigravityProviderAdapter', () => {
     expect(invocations).toHaveLength(2);
     expect(invocations[0]?.args).not.toContain('--conversation');
     expect(invocations[1]?.args).toContain('--conversation');
+    expect(invocations.every((entry) => entry.args?.includes('--output-format'))).toBe(true);
+    expect(invocations.every((entry) => entry.args?.includes('--json-schema'))).toBe(true);
+    expect(invocations.every((entry) => entry.args?.includes('--disable-slash-commands'))).toBe(true);
     expect(invocations.every((entry) => entry.args?.at(-2) === '--print')).toBe(true);
-    expect(invocations.every((entry) => entry.args?.at(-1)?.includes('Required response schema:')))
+    expect(invocations.every((entry) => entry.args?.at(-1)?.includes('Use the supplied output schema.')))
       .toBe(true);
   });
 });

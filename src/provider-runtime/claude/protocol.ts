@@ -80,7 +80,7 @@ export type ClaudeEvent =
   | z.infer<typeof resultEventSchema>;
 
 export class ClaudeAdapterError extends Error {
-  constructor(readonly code: 'adapter_protocol_error' | 'adapter_capability_unsupported') {
+  constructor(readonly code: 'adapter_protocol_error' | 'adapter_capability_unsupported' | 'adapter_provider_failed') {
     super(code);
     this.name = 'ClaudeAdapterError';
   }

@@ -63,6 +63,7 @@ const unverifiedAntigravityTarget = {
   ...antigravityTarget,
   id: 'antigravity-gemini-flash-high',
   nativeModel: 'Gemini 3.5 Flash (High)',
+  reasoningEffort: 'low',
   streamingMode: 'none',
   capabilityVerifiedAt: null,
   capabilities: null,
@@ -91,6 +92,10 @@ function installApi(): void {
     if (path === '/admin/targets/codex-gpt56-max' && method === 'PATCH') {
       mutations.push({ method, path, body: JSON.parse(String(init?.body)) });
       return jsonResponse(target);
+    }
+    if (path === '/admin/targets/antigravity-gemini-flash-high' && method === 'PATCH') {
+      mutations.push({ method, path, body: JSON.parse(String(init?.body)) });
+      return jsonResponse({ ...unverifiedAntigravityTarget, reasoningEffort: null });
     }
     if (path === '/admin/targets/codex-gpt56-max/verify' && method === 'POST') {
       mutations.push({ method, path, body: JSON.parse(String(init?.body)) });
@@ -165,7 +170,9 @@ const availability = ['codex', 'claude', 'cursor', 'opencode', 'antigravity'].ma
     ] : cli === 'opencode' ? [
       { id: 'openai/gpt-5.6', label: 'openai/gpt-5.6', effortOptions: null },
     ] : [
-      { id: 'Gemini 3.5 Flash (High)', label: 'Gemini 3.5 Flash (High)', effortOptions: null },
+      { id: 'Gemini 3.5 Flash (High)', label: 'Gemini 3.5 Flash (High)', effortOptions: ['high'] },
+      { id: 'Orchestrator', label: 'Orchestrator', effortOptions: [] },
+      { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro', effortOptions: null },
     ],
   },
 }));
@@ -463,6 +470,112 @@ describe('Gateway target administration', () => {
         reasoning_effort: 'ultra',
         verify_on_create: true,
         confirm_model_usage: true,
+      }),
+    })));
+  });
+
+  it('keeps an exact Antigravity variant fixed without duplicating its effort in the ID', async () => {
+    const user = userEvent.setup();
+    renderAt('/targets');
+    await user.click(await screen.findByRole('button', { name: 'Create target' }));
+
+    await user.selectOptions(screen.getByLabelText('CLI'), 'antigravity');
+    expect(screen.getByLabelText('Native model')).toHaveValue('Gemini 3.5 Flash (High)');
+    expect(screen.getByLabelText('Reasoning effort')).toBeDisabled();
+    expect(screen.getByLabelText('Reasoning effort')).toHaveValue('high');
+    expect(screen.getByLabelText('Canonical ID')).toHaveValue('antigravity-gemini35flashhigh');
+
+    await user.selectOptions(screen.getByLabelText('Native model'), 'gemini-3.5-pro');
+    await user.selectOptions(
+      screen.getByLabelText('Reasoning effort'),
+      within(screen.getByLabelText('Reasoning effort')).getByRole('option', { name: 'Custom...' }),
+    );
+    await user.type(screen.getByLabelText('Custom reasoning effort'), 'low');
+    await user.selectOptions(screen.getByLabelText('Native model'), 'Gemini 3.5 Flash (High)');
+    expect(screen.queryByLabelText('Custom reasoning effort')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Reasoning effort')).toBeDisabled();
+    expect(screen.getByLabelText('Canonical ID')).toHaveValue('antigravity-gemini35flashhigh');
+
+    await user.click(screen.getByRole('button', { name: 'Create and verify' }));
+    await waitFor(() => expect(mutations).toContainEqual(expect.objectContaining({
+      method: 'POST',
+      path: '/admin/targets',
+      body: expect.objectContaining({
+        id: 'antigravity-gemini35flashhigh',
+        native_model: 'Gemini 3.5 Flash (High)',
+        reasoning_effort: null,
+      }),
+    })));
+  });
+
+  it('shows Orchestrator as provider-managed and submits no effort', async () => {
+    const user = userEvent.setup();
+    renderAt('/targets');
+    await user.click(await screen.findByRole('button', { name: 'Create target' }));
+
+    await user.selectOptions(screen.getByLabelText('CLI'), 'antigravity');
+    await user.selectOptions(screen.getByLabelText('Native model'), 'Orchestrator');
+    const effort = screen.getByLabelText('Reasoning effort');
+    expect(effort).toBeDisabled();
+    expect(effort).toHaveValue('');
+    expect(within(effort).getByRole('option')).toHaveTextContent('N/A (provider default)');
+    expect(screen.getByLabelText('Canonical ID')).toHaveValue('antigravity-orchestrator');
+
+    await user.click(screen.getByRole('button', { name: 'Create and verify' }));
+    await waitFor(() => expect(mutations).toContainEqual(expect.objectContaining({
+      method: 'POST',
+      path: '/admin/targets',
+      body: expect.objectContaining({
+        id: 'antigravity-orchestrator',
+        native_model: 'Orchestrator',
+        reasoning_effort: null,
+      }),
+    })));
+  });
+
+  it('keeps manual effort available for an Antigravity base model', async () => {
+    const user = userEvent.setup();
+    renderAt('/targets');
+    await user.click(await screen.findByRole('button', { name: 'Create target' }));
+
+    await user.selectOptions(screen.getByLabelText('CLI'), 'antigravity');
+    await user.selectOptions(screen.getByLabelText('Native model'), 'gemini-3.5-pro');
+    const effort = screen.getByLabelText('Reasoning effort');
+    expect(effort).toBeEnabled();
+    await user.selectOptions(effort, within(effort).getByRole('option', { name: 'Custom...' }));
+    await user.type(screen.getByLabelText('Custom reasoning effort'), 'high');
+    expect(screen.getByLabelText('Canonical ID')).toHaveValue('antigravity-gemini35pro-high');
+
+    await user.click(screen.getByRole('button', { name: 'Create and verify' }));
+    await waitFor(() => expect(mutations).toContainEqual(expect.objectContaining({
+      method: 'POST',
+      path: '/admin/targets',
+      body: expect.objectContaining({
+        native_model: 'gemini-3.5-pro',
+        reasoning_effort: 'high',
+      }),
+    })));
+  });
+
+  it('does not revive an old conflicting effort for a known Antigravity variant', async () => {
+    const user = userEvent.setup();
+    renderAt('/targets');
+    await user.click(await screen.findByRole('button', {
+      name: 'Edit antigravity-gemini-flash-high',
+    }));
+
+    expect(screen.getByLabelText('Native model')).toHaveValue('Gemini 3.5 Flash (High)');
+    expect(screen.getByLabelText('Reasoning effort')).toBeDisabled();
+    expect(screen.getByLabelText('Reasoning effort')).toHaveValue('high');
+    expect(screen.queryByLabelText('Custom reasoning effort')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save target' }));
+
+    await waitFor(() => expect(mutations).toContainEqual(expect.objectContaining({
+      method: 'PATCH',
+      path: '/admin/targets/antigravity-gemini-flash-high',
+      body: expect.objectContaining({
+        native_model: 'Gemini 3.5 Flash (High)',
+        reasoning_effort: null,
       }),
     })));
   });

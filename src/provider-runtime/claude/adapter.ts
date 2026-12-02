@@ -36,6 +36,7 @@ const ISOLATED_SETTINGS = JSON.stringify({
     'cc-plugin-privacy@builtin': false,
     'cc-plugin-telemetry@builtin': false,
     'cc-plugin-plugin-authoring@builtin': false,
+    'cc-plugin-verbs@builtin': false,
   },
 });
 const SETTINGS_ARGS = ['--setting-sources', '', '--settings', ISOLATED_SETTINGS];
@@ -468,6 +469,9 @@ export class ClaudeProviderAdapter implements ProviderAdapter {
       if (event.type === 'session_started') nativeSessionId = event.nativeSessionId;
       else if (event.type === 'structured_delta') structuredOutput += event.delta;
       else if (event.type === 'completed') completed = true;
+      else if (event.type === 'failed' && event.code === 'adapter_provider_failed') {
+        throw new ClaudeAdapterError('adapter_provider_failed');
+      }
       else throw new ClaudeAdapterError('adapter_protocol_error');
     }
     if (!nativeSessionId || !completed) throw new ClaudeAdapterError('adapter_protocol_error');

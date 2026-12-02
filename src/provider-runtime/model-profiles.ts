@@ -130,7 +130,7 @@ const flashProfile: ModelCapabilityProfile = {
   priority: 85,
 };
 
-export const OFFICIAL_GATEWAY_MODEL_PROFILE_CATALOG_VERSION = 2;
+export const OFFICIAL_GATEWAY_MODEL_PROFILE_CATALOG_VERSION = 3;
 
 export const OFFICIAL_GATEWAY_MODEL_PROFILES: ModelProfileCatalogByCli = {
   codex: {
@@ -160,6 +160,12 @@ export const OFFICIAL_GATEWAY_MODEL_PROFILES: ModelProfileCatalogByCli = {
     '*gemini*flash*': flashProfile,
   },
   antigravity: {
+    'gemini-4-carbon*': {
+      summary: 'Single-model reasoning for complex debugging and planning.',
+      strengths: ['Tracing interactions across modules', 'Planning changes with multiple constraints'],
+      weaknesses: ['Use a lighter model for routine edits'],
+      recommendedFor: ['complex_debugging', 'architecture_decision'], priority: 82,
+    },
     'gemini-4-neon*': {
       ...sonnetProfile, summary: 'Balanced reasoning for complex coding and analysis.',
     },
@@ -167,7 +173,7 @@ export const OFFICIAL_GATEWAY_MODEL_PROFILES: ModelProfileCatalogByCli = {
       ...opusProfile, summary: 'Reasoning and planning for multi-step engineering tasks.',
     },
     'gemini-4-hydrogen*': flashProfile,
-    'gemini-pro-orchestrator-*': {
+    'gemini-pro-orchestrator*': {
       summary: 'Multi-model planning and implementation.', recommendedFor: ['multi_step_implementation'],
       weaknesses: ['Not suitable when execution must stay on one model'], priority: 75,
     },
@@ -406,38 +412,36 @@ export function withModelProfiles(
         identifiers,
         userOverrides,
       );
-      const effortProfiles = profile === undefined
-        ? undefined
-        : Object.fromEntries(
-            Object.keys(profile.effortProfiles ?? {}).flatMap((effort) => {
-              const effective = resolveGatewayModelProfile(
-                cli,
-                identifiers,
-                userOverrides,
-                effort,
-              );
-              if (!effective?.selectedEffort) return [];
-              const {
-                source: _source,
-                selectedEffort: _selectedEffort,
-                effortProfiles: _nestedEffortProfiles,
-                ...details
-              } = effective;
-              return [[effort, details]];
-            }),
+      if (profile === undefined) return { ...option };
+      const supportedEfforts = Array.isArray(option.effortOptions)
+        ? new Set(option.effortOptions)
+        : null;
+      const effortProfiles = Object.fromEntries(
+        Object.keys(profile.effortProfiles ?? {}).flatMap((effort) => {
+          if (supportedEfforts !== null && !supportedEfforts.has(effort)) return [];
+          const effective = resolveGatewayModelProfile(
+            cli,
+            identifiers,
+            userOverrides,
+            effort,
           );
+          if (!effective?.selectedEffort) return [];
+          const {
+            source: _source,
+            selectedEffort: _selectedEffort,
+            effortProfiles: _nestedEffortProfiles,
+            ...details
+          } = effective;
+          return [[effort, details]];
+        }),
+      );
+      const { effortProfiles: _originalEffortProfiles, ...profileDetails } = profile;
       return {
         ...option,
-        ...(profile === undefined
-          ? {}
-          : {
-              profile: {
-                ...profile,
-                ...(effortProfiles && Object.keys(effortProfiles).length > 0
-                  ? { effortProfiles }
-                  : {}),
-              },
-            }),
+        profile: {
+          ...profileDetails,
+          ...(Object.keys(effortProfiles).length > 0 ? { effortProfiles } : {}),
+        },
       };
     }),
   };

@@ -432,6 +432,28 @@ describe('CodexProviderAdapter', () => {
     expect(findRequest(h, 'model/list')).toBeDefined();
   });
 
+  it('accepts the Codex 0.173.0 initialize notifications and model/list shape', async () => {
+    const h = harness('codex-0.173.0', () => '0.173.0');
+
+    await expect(h.adapter.probeCapabilities({ mode: 'static' })).resolves.toMatchObject({
+      available: true,
+      version: '0.173.0',
+      modelOptions: [
+        {
+          id: 'gpt-6.2-sol',
+          label: 'GPT-6.2-Sol',
+          effortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        },
+        {
+          id: 'gpt-6.2-astra',
+          label: 'GPT-6.2-Astra',
+          effortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        },
+      ],
+    });
+    expect(h.requests().some((entry) => entry.method === 'turn/start')).toBe(false);
+  });
+
   it('follows model cursors, filters hidden and duplicate IDs and preserves new efforts', async () => {
     const h = harness('paged-catalog');
     expect(await h.adapter.probeCapabilities()).toMatchObject({
@@ -455,7 +477,7 @@ describe('CodexProviderAdapter', () => {
     expect((await h.adapter.probeCapabilities()).version).toBe(version);
     const running = h.adapter.start(request())[Symbol.asyncIterator]();
     expect((await running.next()).value?.type).toBe('session_started');
-    version = '0.171.0';
+    version = '0.173.0';
     expect((await h.adapter.probeCapabilities()).version).toBe(version);
     expect((await h.adapter.probeCapabilities()).version).toBe(version);
     expect(h.specs.filter((spec) => spec.args.join(' ') === 'app-server --stdio')).toHaveLength(2);

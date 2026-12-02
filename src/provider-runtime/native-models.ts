@@ -13,13 +13,26 @@ export function parseAgyModels(output: string): { id: string; label?: string }[]
   return [...models.values()];
 }
 
-export function agyModelArgs(model?: string, effort?: string | null): string[] {
+function agyModelId(model?: string): string | undefined {
   // Older Agent Squad versions persisted the entire tab-separated catalog row.
-  const id = model?.split('\t')[0]?.trim();
-  const encoded = id?.match(/(?:-|\s\()(low|medium|high|xhigh|max)\)?$/i)?.[1]?.toLowerCase();
+  return model?.split('\t', 1)[0]?.trim();
+}
+
+export function agyModelEffortOptions(model?: string): string[] | undefined {
+  const id = agyModelId(model);
+  if (!id) return undefined;
+  // Orchestrator configures its planner and executor separately inside agy.
+  if (/^(?:gemini-pro-orchestrator(?:-[\w-]+)?|Orchestrator(?: \([^)]+\))?)$/i.test(id)) return [];
+  const match = /-(low|medium|high|xhigh|max)$|\s\((low|medium|high|xhigh|max)\)$/i.exec(id);
+  const fixed = match?.[1] ?? match?.[2];
+  return fixed ? [fixed.toLowerCase()] : undefined;
+}
+
+export function agyModelArgs(model?: string, effort?: string | null): string[] {
+  const id = agyModelId(model);
   return [
     ...(id ? ['--model', id] : []),
-    ...(effort && effort !== encoded ? ['--effort', effort] : []),
+    ...(effort && agyModelEffortOptions(id) === undefined ? ['--effort', effort] : []),
   ];
 }
 

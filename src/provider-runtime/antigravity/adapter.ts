@@ -1,6 +1,10 @@
 import { homedir } from 'node:os';
 import { renderProviderInput } from '../provider-input.js';
-import { agyModelArgs, parseAgyModels } from '../native-models.js';
+import {
+  agyModelArgs,
+  agyModelEffortOptions,
+  parseAgyModels,
+} from '../native-models.js';
 import {
   spawnManagedProcess,
   type ManagedProcess,
@@ -21,7 +25,10 @@ import {
 } from './conversation.js';
 
 const COMMAND_OUTPUT_LIMIT_BYTES = 64 * 1024;
+const COMMAND_TIMEOUT_MS = 15_000;
+const FEATURE_CACHE_MS = 60_000;
 const TURN_OUTPUT_LIMIT_BYTES = 1024 * 1024;
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const REQUIRED_HELP_FLAGS = [
   '--sandbox',
   '--model',
@@ -58,6 +65,14 @@ interface StaticMetadata {
   version: string;
   models: ProviderModelOption[];
   supportsEffort: boolean;
+}
+
+interface CliFeatures {
+  version: string;
+  supportsEffort: boolean;
+  supportsJsonOutput: boolean;
+  supportsJsonSchema: boolean;
+  supportsDisableSlashCommands: boolean;
 }
 
 class AntigravityAdapterError extends Error {
@@ -131,6 +146,50 @@ function failureEvent(error: unknown, nativeStateAdvanced: boolean): ProviderEve
   };
 }
 
+function parseVersion(output: string): string {
+  const version = output.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0];
+  if (!version) throw new AntigravityAdapterError('adapter_protocol_error');
+  return version;
+}
+
+function parseModernOutput(
+  rawOutput: string,
+  expectedConversationId: string | null,
+  requireStructuredOutput: boolean,
+): { sessionId: string; output: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawOutput);
+  } catch {
+    throw new AntigravityAdapterError('adapter_protocol_error');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new AntigravityAdapterError('adapter_protocol_error');
+  }
+
+  const envelope = parsed as Record<string, unknown>;
+  const sessionId = envelope.conversation_id;
+  const response = envelope.response;
+  if (typeof sessionId !== 'string'
+    || !UUID_SHAPE.test(sessionId)
+    || (expectedConversationId !== null && sessionId !== expectedConversationId)
+    || envelope.status !== 'SUCCESS') {
+    throw new AntigravityAdapterError('adapter_protocol_error');
+  }
+
+  if (!requireStructuredOutput) {
+    if (typeof response !== 'string' || !response.trim()) throw new AntigravityAdapterError('adapter_protocol_error');
+    return { sessionId, output: response.trim() };
+  }
+  // In 1.5.22 response may contain multiple drafts; only structured_output is the final payload.
+  if (!Object.hasOwn(envelope, 'structured_output')) {
+    throw new AntigravityAdapterError('adapter_protocol_error');
+  }
+  const output = JSON.stringify(envelope.structured_output);
+  if (output === undefined) throw new AntigravityAdapterError('adapter_protocol_error');
+  return { sessionId, output };
+}
+
 async function disposeQuietly(managed: ManagedProcess): Promise<void> {
   try {
     await managed.dispose();
@@ -154,30 +213,7 @@ async function readBoundedOutput(
   return Buffer.concat(chunks, size).toString('utf8');
 }
 
-function boundedOutputCollector(
-  stream: NodeJS.ReadableStream,
-  limitBytes: number,
-): { value(): string; stop(): void } {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let overflow = false;
-  const onData = (value: unknown): void => {
-    const chunk = Buffer.isBuffer(value) ? value : Buffer.from(String(value));
-    size += chunk.length;
-    if (size > limitBytes) overflow = true;
-    else chunks.push(chunk);
-  };
-  stream.on('data', onData);
-  return {
-    value() {
-      if (overflow) throw new AntigravityAdapterError('adapter_protocol_error');
-      return Buffer.concat(chunks, size).toString('utf8');
-    },
-    stop() { stream.removeListener('data', onData); },
-  };
-}
-
-export function renderAntigravityPrompt(request: Pick<ProviderRequest, 'input' | 'outputSchema'>): string {
+export function renderAntigravityPrompt(request: Pick<ProviderRequest, 'input' | 'outputSchema'>, nativeSchema = false): string {
   const transcript = renderProviderInput(request.input);
   const sections = [
     [
@@ -187,7 +223,9 @@ export function renderAntigravityPrompt(request: Pick<ProviderRequest, 'input' |
     ].join(' '),
     `API conversation:\n${transcript}`,
   ];
-  if (request.outputSchema !== null) {
+  if (nativeSchema && request.outputSchema !== null) {
+    sections.push('Use the supplied output schema. Put plain answer text in assistant_text.content, not serialized JSON. Describe requested client function calls in tool_calls; do not execute them.');
+  } else if (request.outputSchema !== null) {
     sections.push(
       `Required response schema:\n${JSON.stringify(request.outputSchema)}`,
       [
@@ -212,6 +250,8 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
   private readonly command: string;
   private readonly launchCwd = process.cwd();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private cliFeaturesCache: CliFeatures | null = null;
+  private featuresCheckedAt = 0;
 
   constructor(options: AntigravityProviderAdapterOptions = {}) {
     this.spawnProcess = options.spawnProcess ?? spawnManagedProcess;
@@ -224,7 +264,9 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
     request: ProviderProbeRequest = { mode: 'static' },
   ): Promise<ProviderCapabilities> {
     try {
-      const metadata = await this.staticMetadata();
+      const metadata = await this.staticMetadata(
+        request.mode === 'conformance' ? request.signal : undefined,
+      );
       if (request.mode === 'static') return capabilities(metadata, false);
       await this.verifyConformance(request);
       return capabilities(metadata, true);
@@ -252,13 +294,18 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
     request: ProviderRequest,
     nativeSessionId: string | null,
     prompt: string,
+    features: CliFeatures,
+    useNativeSchema: boolean,
   ): string[] {
     return [
       '--sandbox',
+      ...(features.supportsDisableSlashCommands ? ['--disable-slash-commands'] : []),
       ...agyModelArgs(request.model, request.effort),
       '--print-timeout',
       formatAgyTimeout(request.runTimeoutMs),
       ...(nativeSessionId ? ['--conversation', nativeSessionId] : []),
+      ...(features.supportsJsonOutput ? ['--output-format', 'json'] : []),
+      ...(useNativeSchema ? ['--json-schema', JSON.stringify(request.outputSchema)] : []),
       '--print',
       prompt,
     ];
@@ -283,13 +330,21 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
     request.signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const prompt = renderAntigravityPrompt(request);
-      const priorConversationId = nativeSessionId === null
+      const features = await this.cliFeatures(request.signal);
+      // agy requires an object root for --json-schema; client tool unions are validated by Gateway.
+      const useNativeSchema = features.supportsJsonSchema && request.outputSchema?.type === 'object';
+      const prompt = renderAntigravityPrompt(request, useNativeSchema);
+      if (request.signal.aborted) {
+        cancellationRequested = true;
+        yield { type: 'cancelled' };
+        return;
+      }
+      const priorConversationId = !features.supportsJsonOutput && nativeSessionId === null
         ? getAntigravityConversationId(this.homeDir, request.workspace)
         : null;
       managed = this.spawnProcess({
         command: this.command,
-        args: this.args(request, nativeSessionId, prompt),
+        args: this.args(request, nativeSessionId, prompt, features, useNativeSchema),
         cwd: request.workspace,
         env: { ...this.env },
       });
@@ -311,13 +366,24 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
         throw Object.assign(new Error('adapter_process_error'), { code: 'adapter_process_error' });
       }
 
-      const sessionId = nativeSessionId
-        ?? getAntigravityConversationId(this.homeDir, request.workspace);
-      const output = rawOutput.trim();
-      if (!sessionId
-        || (nativeSessionId === null && sessionId === priorConversationId)
-        || output.length === 0) {
-        throw new AntigravityAdapterError('adapter_protocol_error');
+      let sessionId: string;
+      let output: string;
+      if (features.supportsJsonOutput) {
+        ({ sessionId, output } = parseModernOutput(
+          rawOutput,
+          nativeSessionId,
+          useNativeSchema,
+        ));
+      } else {
+        sessionId = nativeSessionId
+          ?? getAntigravityConversationId(this.homeDir, request.workspace)
+          ?? '';
+        output = rawOutput.trim();
+        if (!sessionId
+          || (nativeSessionId === null && sessionId === priorConversationId)
+          || output.length === 0) {
+          throw new AntigravityAdapterError('adapter_protocol_error');
+        }
       }
       yield { type: 'session_started', nativeSessionId: sessionId };
       yield request.outputSchema === null
@@ -340,46 +406,88 @@ export class AntigravityProviderAdapter implements ProviderAdapter {
     }
   }
 
-  private async staticMetadata(): Promise<StaticMetadata> {
-    const versionOutput = await this.runCommand(['--version']);
-    const helpOutput = await this.runCommand(['--help']);
+  private async staticMetadata(signal?: AbortSignal): Promise<StaticMetadata> {
+    const features = await this.cliFeatures(signal, true);
+    const modelsOutput = await this.runCommand(['models'], true, signal);
+    const models = parseAgyModels(modelsOutput).map(({ id, label }) => ({
+      id, label: label ?? id, effortOptions: agyModelEffortOptions(id) ?? null,
+    }));
+    if (!models.length) throw new AntigravityAdapterError('adapter_protocol_error');
+    return { version: features.version, models, supportsEffort: features.supportsEffort };
+  }
+
+  private async cliFeatures(signal?: AbortSignal, rescan = false): Promise<CliFeatures> {
+    if (!rescan && this.cliFeaturesCache && Date.now() - this.featuresCheckedAt < FEATURE_CACHE_MS) return this.cliFeaturesCache;
+    const versionOutput = await this.runCommand(['--version'], false, signal);
+    const version = parseVersion(versionOutput);
+    if (this.cliFeaturesCache?.version === version) {
+      this.featuresCheckedAt = Date.now();
+      return this.cliFeaturesCache;
+    }
+
+    const helpOutput = await this.runCommand(['--help'], false, signal);
     if (REQUIRED_HELP_FLAGS.some((flag) => !helpOutput.includes(flag))) {
       throw new AntigravityAdapterError('adapter_capability_unsupported');
     }
-    const modelsOutput = await this.runCommand(['models'], true);
-    const version = versionOutput.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0];
-    if (!version) throw new AntigravityAdapterError('adapter_protocol_error');
-    const models = parseAgyModels(modelsOutput).map(({ id, label }) => ({
-      id, label: label ?? id, effortOptions: null,
-    }));
-    if (!models.length) throw new AntigravityAdapterError('adapter_protocol_error');
-    return { version, models, supportsEffort: helpOutput.includes('--effort') };
+    const outputFlag = helpOutput.split(/\r?\n/).find((line) => /^\s*--output-format\b/.test(line)) ?? '';
+    const supportsJsonOutput = /(?:^|[\s(,|])json(?=$|[\s),|.])/i.test(outputFlag);
+    const features: CliFeatures = {
+      version,
+      supportsEffort: helpOutput.includes('--effort'),
+      supportsJsonOutput,
+      supportsJsonSchema: supportsJsonOutput && helpOutput.includes('--json-schema'),
+      supportsDisableSlashCommands: helpOutput.includes('--disable-slash-commands'),
+    };
+    this.cliFeaturesCache = features;
+    this.featuresCheckedAt = Date.now();
+    return features;
   }
 
-  private async runCommand(args: string[], stdoutOnly = false): Promise<string> {
+  private async runCommand(
+    args: string[],
+    stdoutOnly = false,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) throw new AntigravityAdapterError('adapter_protocol_error');
     const managed = this.spawnProcess({
       command: this.command,
       args,
       cwd: this.launchCwd,
       env: { ...this.env },
     });
-    const stdout = boundedOutputCollector(managed.stdout, COMMAND_OUTPUT_LIMIT_BYTES);
-    const stderr = boundedOutputCollector(managed.stderr, COMMAND_OUTPUT_LIMIT_BYTES);
+    let cancellationRequested = false;
+    const onAbort = () => {
+      cancellationRequested = true;
+      void managed.interrupt().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    const timeout = setTimeout(() => {
+      cancellationRequested = true;
+      void managed.interrupt(0).catch(() => undefined);
+    }, COMMAND_TIMEOUT_MS);
+    timeout.unref();
     managed.stdin.end();
     try {
-      const exit = await managed.exited;
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      const [exit, stdout, stderr] = await Promise.all([
+        managed.exited,
+        readBoundedOutput(managed.stdout, COMMAND_OUTPUT_LIMIT_BYTES),
+        readBoundedOutput(managed.stderr, COMMAND_OUTPUT_LIMIT_BYTES),
+      ]);
+      if (cancellationRequested) {
+        throw new AntigravityAdapterError('adapter_protocol_error');
+      }
       if (exit.code !== 0) {
         throw Object.assign(new Error('adapter_process_error'), { code: 'adapter_process_error' });
       }
-      const output = stdoutOnly ? stdout.value() : [stdout.value(), stderr.value()].join('\n');
+      const output = stdoutOnly ? stdout : [stdout, stderr].join('\n');
       if (output.trim().length === 0) {
         throw new AntigravityAdapterError('adapter_protocol_error');
       }
       return output;
     } finally {
-      stdout.stop();
-      stderr.stop();
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
       await disposeQuietly(managed);
     }
   }

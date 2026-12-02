@@ -164,7 +164,7 @@ describe('ClaudeProviderAdapter', () => {
     const args = h.specs[0]!.args;
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({
       disableAllHooks: true, permissions: { deny: ['Agent', 'Task'] },
-      enabledPlugins: { 'cc-plugin-agents-md@builtin': false },
+      enabledPlugins: { 'cc-plugin-agents-md@builtin': false, 'cc-plugin-verbs@builtin': false },
     });
     expect(JSON.stringify(h.specs[0]?.args)).not.toContain('Say hello.');
     expect(h.invocations()).toEqual([{
@@ -281,6 +281,15 @@ describe('ClaudeProviderAdapter', () => {
     expect(JSON.stringify(events)).not.toContain('Sensitive Claude fixture failure details');
   });
 
+  it('distinguishes a rejected provider request from an incompatible protocol when verifying', async () => {
+    const result = await harness('provider-error').adapter.probeCapabilities({
+      mode: 'conformance', targetId: 'test', model: 'haiku', effort: 'low',
+      workspace: '/tmp/claude-workspace', signal: new AbortController().signal,
+    });
+    expect(result).toMatchObject({ verified: false, error: 'adapter_provider_failed' });
+    expect(JSON.stringify(result)).not.toContain('Sensitive');
+  });
+
   it('marks native state advanced when protocol failure occurs after stdin delivery but before init', async () => {
     const h = harness('protocol-error-before-init');
     const providerRequest = request();
@@ -378,6 +387,23 @@ describe('ClaudeProviderAdapter', () => {
       ['claude', ['--help']],
       ['claude', expect.arrayContaining(['--safe-mode', '--no-session-persistence', '--strict-mcp-config', '--tools', '', '--input-format', 'stream-json'])],
     ]);
+    expect(h.invocations()).toHaveLength(0);
+  });
+
+  it('parses the sanitized Claude Code 2.1.334 initialize capture', async () => {
+    const h = harness('catalog-2.1.334');
+
+    await expect(h.adapter.probeCapabilities({ mode: 'static' })).resolves.toMatchObject({
+      available: true,
+      version: '2.1.334',
+      modelOptions: [
+        { id: 'default', label: 'Default (recommended)', effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'opus', label: 'Opus', effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'fable', label: 'Fable', effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'sonnet', label: 'Sonnet', effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        { id: 'haiku', label: 'Haiku', effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'] },
+      ],
+    });
     expect(h.invocations()).toHaveLength(0);
   });
 

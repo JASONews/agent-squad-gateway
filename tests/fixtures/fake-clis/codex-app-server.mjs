@@ -1,8 +1,12 @@
-import { appendFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 const scenario = process.env.FAKE_CODEX_SCENARIO ?? 'structured';
 const recordPath = process.env.FAKE_CODEX_RECORD;
+const codex0173 = JSON.parse(readFileSync(
+  new URL('./codex-0.173.0-app-server.json', import.meta.url),
+  'utf8',
+));
 let pending = '';
 let phase = 'new';
 let threadSequence = 0;
@@ -228,11 +232,20 @@ function handle(message) {
     if (phase !== 'new') return failProtocol(id);
     experimentalApiEnabled = params?.capabilities?.experimentalApi === true;
     phase = 'initialized-response';
-    response(id, { userAgent: 'fake-codex-app-server' });
-    notification('remoteControl/status/changed', {
-      status: 'disabled',
-      serverName: 'fake-codex',
-    });
+    if (scenario === 'codex-0.173.0') {
+      response(id, Object.fromEntries(
+        codex0173.initializeResultShape.map((key) => [key, `fixture-${key}`]),
+      ));
+      for (const notificationMethod of codex0173.startupNotificationMethods) {
+        notification(notificationMethod, {});
+      }
+    } else {
+      response(id, { userAgent: 'fake-codex-app-server' });
+      notification('remoteControl/status/changed', {
+        status: 'disabled',
+        serverName: 'fake-codex',
+      });
+    }
     return;
   }
   if (method === 'initialized' && id === undefined && phase === 'initialized-response') {
@@ -242,6 +255,7 @@ function handle(message) {
   if (!requireInitialized(id)) return;
 
   if (method === 'model/list') {
+    if (scenario === 'codex-0.173.0') return response(id, codex0173.modelList);
     if (scenario === 'paged-catalog' || scenario === 'repeated-cursor') {
       return response(id, params.cursor ? {
         data: [{ id: 'first' }, { id: 'second', supportedReasoningEfforts: [{ reasoningEffort: 'ultra' }] }],

@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
 const args = process.argv.slice(2);
@@ -61,6 +61,10 @@ function sessionId() {
 }
 
 function emitInit() {
+  const plugins = scenario === 'unexpected-plugin' ? [{ name: 'custom' }] : [];
+  if (JSON.parse(option('--settings') ?? '{}').enabledPlugins?.['cc-plugin-verbs@builtin'] !== false) {
+    plugins.push({ name: 'cc-plugin-verbs' });
+  }
   writeLine({
     type: 'system',
     subtype: 'init',
@@ -70,7 +74,7 @@ function emitInit() {
     slash_commands: [],
     skills: [],
     agents: scenario === 'native-schema' ? ['claude', 'Explore', 'general-purpose', 'Plan'] : [],
-    plugins: scenario === 'unexpected-plugin' ? [{ name: 'custom' }] : [],
+    plugins,
     permissionMode: 'dontAsk',
   }, true);
 }
@@ -197,7 +201,9 @@ async function emitTurn() {
 }
 
 if (args.length === 1 && args[0] === '--version') {
-  process.stdout.write('Claude Code 9.9.9-test\n');
+  process.stdout.write(scenario === 'catalog-2.1.334'
+    ? '2.1.334 (Claude Code)\n'
+    : 'Claude Code 9.9.9-test\n');
 } else if (args.length === 1 && args[0] === '--help') {
   const flags = scenario === 'help-missing-flag'
     ? FIXED_FLAGS.filter((flag) => flag !== '--no-chrome')
@@ -210,6 +216,13 @@ if (args.length === 1 && args[0] === '--version') {
     if (stdin.startsWith('{"type":"control_request"')) {
       const { request_id, request } = JSON.parse(stdin);
       if (request.subtype !== 'initialize' || scenario === 'legacy-catalog') { process.exitCode = 2; return; }
+      if (scenario === 'catalog-2.1.334') {
+        process.stdout.write(readFileSync(
+          new URL('../claude-code-2.1.334-initialize.jsonl', import.meta.url),
+          'utf8',
+        ));
+        return;
+      }
       console.log(JSON.stringify({ type: 'control_response', response: {
         request_id, subtype: 'success', response: { models: [
           { value: 'default', displayName: 'Claude Code default', supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },

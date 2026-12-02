@@ -99,7 +99,7 @@ start, the Gateway creates `~/.agent-squad/gateway/config.json`:
 For host-only access, change `address` to `127.0.0.1`. Set `web_ui_auth` to `token` when the admin
 UI is reachable from an untrusted network. Restart the Gateway after editing the file.
 
-After a CLI upgrade, use **Scan CLIs** to refresh the account's available models. Codex and Claude Code return per-model effort options; Antigravity returns exact variant IDs. Scanning alone does not expose a model through the API.
+After a CLI upgrade, use **Scan CLIs** to refresh the account's available models. Codex and Claude Code return per-model effort options. Antigravity variants such as `gemini-4-carbon-high` fix the effort; Orchestrator takes no separate effort. Gateway uses the native conversation ID when Antigravity supports JSON output. Scanning alone does not expose new models through the API.
 
 Gateway maintains advisory default profiles for models discovered through Codex, OpenCode,
 Antigravity, Claude Code, Cursor Agent, and Kimi Code. The target editor displays strengths,
